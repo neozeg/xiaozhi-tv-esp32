@@ -25,6 +25,7 @@ THRESHOLD = 110
 EXTRA_CHARS = (
     "加载中连接读取频道列表缓冲画面正在重故障断开失败试卡住解码无信号换台一切常电量"
     "充网络服器请已等待秒静音恢复启动就绪完成检测百分比"
+    "上下一组音量加减前后跳转动作键长按短"
 )
 
 
@@ -91,12 +92,17 @@ def main():
         if bbox:
             crop = canvas.crop(bbox)
             cw, chh = crop.size
-            scale = min(w / cw, GLYPH_H / chh)
+            # 不放大：旧版用 min(w/cw, H/chh) 会把 '.' 这种 2x2 的小标点
+            # 拉成 8x8 实心方块（加载中省略号看起来像三个色块）。
+            scale = min(w / cw, GLYPH_H / chh, 1.0)
             nw = max(1, int(round(cw * scale)))
             nh = max(1, int(round(chh * scale)))
             small = crop.resize((nw, nh), resample)
             glyph = Image.new("L", (w, GLYPH_H), 0)
-            glyph.paste(small, ((w - nw) // 2, (GLYPH_H - nh) // 2))
+            # 句读类小标点贴基线，其余居中
+            oy = (GLYPH_H - nh - 2) if ch in ".,:;" else (GLYPH_H - nh) // 2
+            if oy < 0: oy = 0
+            glyph.paste(small, ((w - nw) // 2, oy))
             px = glyph.load()
             for y in range(GLYPH_H):
                 row = 0

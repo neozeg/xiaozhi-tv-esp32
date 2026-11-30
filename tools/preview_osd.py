@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""本地预览 OSD 版式：解析 main/osd_font.h，把「加载中 / 故障 / 一切正常 / 正常播放」
-四种状态叠加到真实视频帧上，检查字模清晰、文本不超界、区域互不遮挡。
+"""本地预览 OSD 版式：解析 main/osd_font.h，把「加载中 / 故障 / 按键动作 / 正常播放」
+等状态叠加到真实视频帧上，检查字模清晰、文本不超界、区域互不遮挡。
 
 与固件 main/osd.c 的布局保持一致：
-  底部 26px 频道条 / 居中 28px 状态横幅 / 右上角电池电量
-输出: tools/osd_preview.png（4 张 240x240 画面纵向拼图，2 倍放大）
+  底部 26px 频道条 / 居中 28px 状态横幅 / 左上角动作条 / 右上角电池电量
+输出: tools/osd_preview.png（6 张 240x240 画面纵向拼图，2 倍放大）
 """
 import os
 import re
@@ -20,6 +20,7 @@ OUT = os.path.join(HERE, "osd_preview.png")
 W = H = 240
 BAR_H = 26
 BANNER_H = 28
+ACTION_MAX_X = 158
 PAD = 4
 GLYPH_H = 16
 COL_WHITE = (255, 255, 255)
@@ -27,12 +28,15 @@ COL_YELLOW = (255, 224, 0)
 COL_RED = (248, 0, 0)
 COL_GREEN = (0, 224, 0)
 COL_GREY = (132, 132, 132)
+COL_CYAN = (0, 255, 255)
 
 STATES = [
-    ("加载中（一直显示）", "[加载中] 连接WiFi...", COL_YELLOW, "[央视频]-CCTV1综合", 87, False),
-    ("故障（一直显示）", "[故障] 无信号 换台 12s", COL_RED, "[香港]-凤凰资讯", 12, False),
-    ("一切正常（5 秒）", "一切正常 电量87%", COL_GREEN, "[卫视]-东方卫视", 87, False),
-    ("正常播放（仅底部条）", None, None, "[广东]-大湾区卫视（海外版）", 87, True),
+    ("加载中（常驻）", "[加载中] 连接WiFi...", COL_YELLOW, "[央视频]-CCTV1综合", 100, True, None),
+    ("故障（常驻）", "[故障] 无信号 换台 12s", COL_RED, "[香港]-凤凰资讯", 12, False, None),
+    ("下一频道（1.8s）", None, None, "[央视频]-CCTV2财经", 87, False, "下一频道"),
+    ("音量+（1.8s）", None, None, "[央视频]-CCTV3综艺", 87, False, "音量+ 15%"),
+    ("上一组（1.8s）", None, None, "[香港]-凤凰资讯", 87, False, "上一组 [卫视]"),
+    ("正常播放（仅电量）", None, None, "[广东]-大湾区卫视（海外版）", 87, True, None),
 ]
 
 
@@ -61,14 +65,14 @@ def dim(img, box):
     img.paste(Image.alpha_composite(region, overlay).convert("RGB"), (box[0], box[1]))
 
 
-def draw_text(img, x, y, text, color, glyphs):
+def draw_text(img, x, y, text, color, glyphs, right=W - 2):
     px = img.load()
     for ch in text:
         g = glyphs.get(ord(ch)) or glyphs.get(ord("?"))
         if not g:
             continue
         gw, bits = g
-        if x + gw > W - 2:
+        if x + gw > right:
             return x, True
         for row in range(GLYPH_H):
             line = (bits[row * 2] << 8) | bits[row * 2 + 1]
@@ -96,9 +100,19 @@ def draw_battery(img, pct, charging, glyphs):
     draw_text(img, bx + 23, 4, txt, COL_WHITE, glyphs)
     if charging:
         draw_text(img, bx + 23 + text_width(txt, glyphs) + 1, 4, "+", COL_YELLOW, glyphs)
+    return x0
 
 
-def render(base, banner, color, chan, pct, charging, glyphs):
+def draw_action(img, text, glyphs):
+    if not text:
+        return []
+    bw = min(text_width(text, glyphs) + 12, ACTION_MAX_X - 2)
+    dim(img, (2, 2, 2 + bw, 20))
+    _, cut = draw_text(img, 6, 4, text, COL_CYAN, glyphs, right=ACTION_MAX_X)
+    return ["动作条 %dpx 右界=%d 截断=%s" % (text_width(text, glyphs), ACTION_MAX_X, cut)]
+
+
+def render(base, banner, color, chan, pct, charging, action, glyphs):
     img = base.copy()
     notes = []
 
@@ -117,7 +131,10 @@ def render(base, banner, color, chan, pct, charging, glyphs):
         _, cut = draw_text(img, x0 + 8, y0 + (BANNER_H - GLYPH_H) // 2, banner, color, glyphs)
         notes.append("横幅 %dpx 截断=%s" % (tw, cut))
 
-    draw_battery(img, pct, charging, glyphs)
+    notes += draw_action(img, action, glyphs)
+    bx0 = draw_battery(img, pct, charging, glyphs)
+    if action:
+        notes.append("电量起点 x=%d（动作条右界 %d，无重叠）" % (bx0, ACTION_MAX_X))
     return img, notes
 
 
@@ -132,10 +149,13 @@ def main():
 
     scale = 2
     panels = []
-    for title, banner, color, chan, pct, charging in STATES:
-        img, notes = render(base, banner, color, chan, pct, charging, glyphs)
+    for title, banner, color, chan, pct, charging, action in STATES:
+        img, notes = render(base, banner, color, chan, pct, charging, action, glyphs)
         big = img.resize((W * scale, H * scale), Image.NEAREST)
-        ImageDraw.Draw(big).text((8, 8), title, fill=COL_YELLOW)
+        d = ImageDraw.Draw(big)
+        # 标题下移到动作条下方，避免与左上角青色动作提示重叠
+        d.rectangle((4, 42, 150, 62), fill=(0, 0, 0))
+        d.text((8, 44), title, fill=COL_YELLOW)
         panels.append(big)
         print("  %-22s %s" % (title, " | ".join(notes)))
 

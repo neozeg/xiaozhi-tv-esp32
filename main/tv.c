@@ -61,8 +61,13 @@
 #ifndef TV_SERVER_URL
 #define TV_SERVER_URL "http://192.168.6.212:1906"
 #endif
-#define CHANNEL_MAX     200
-#define GROUP_MAX       64
+// 服务端 /api/channels 默认只发前 200 台（7 组），会把广东组之后的组全截掉。
+// 设备改用 ?full=1 读完整列表（实测 1258 台 / 63 组 / 约 258KB JSON），
+// /video/<id> 与 /audio/<id> 本来就是按服务端全量列表的索引取流，无需改服务端。
+#define CHANNEL_MAX     1400
+#define GROUP_MAX       96
+#define CHANNELS_JSON_MAX  (320 * 1024)   // 全量 JSON 放 PSRAM，留足余量
+#define CHANNELS_URL_SUFFIX "/api/channels?full=1"
 #define FRAME_MIN_MS    80   // 最高约 12fps
 // 部分直播源失效时，服务端会建立 HTTP 连接却迟迟不发帧（ffmpeg 拉不到流）。
 // 旧版 timeout_ms=20000 让 video_task 卡在 esp_http_client_read 里，
@@ -300,7 +305,7 @@ static void volume_save(void)
     }
 }
 
-static void volume_step(int delta)
+static int volume_step(int delta)
 {
     int v = s_volume + delta;
     if (v < 0) v = 0;
@@ -311,6 +316,7 @@ static void volume_step(int delta)
         volume_save();
     }
     ESP_LOGI(TAG, "音量 -> %d%%", s_volume);
+    return s_volume;
 }
 
 /* ============ 按键（短按换台 / 长按调音量） ============ */
@@ -338,29 +344,27 @@ static void switch_channel(int delta)
     }
 }
 
-// BOOT 短按：跳到下一组的第一个频道（循环）。无分组信息时退化为回频道 0。
-static void switch_group_next(void)
+static int group_of(int ch);   // 定义在下方 OSD 段，这里先声明
+
+// BOOT 切组：delta=+1 下一组 / -1 上一组（循环）。返回目标组索引，失败返回 -1。
+static int switch_group(int delta)
 {
-    if (s_channel_count <= 0) return;
+    if (s_channel_count <= 0) return -1;
     if (s_group_count <= 1) {          // 没有有效分组，沿用旧行为
         if (s_channel != 0) {
             s_channel = 0;
-            ESP_LOGI(TAG, "BOOT 短按 -> 频道 0: %s", s_channel_names[0]);
+            ESP_LOGI(TAG, "BOOT 切组 -> 频道 0: %s", s_channel_names[0]);
         }
-        return;
+        return -1;
     }
-    // 找当前频道属于哪一组
-    int cur = 0;
-    for (int i = 0; i < s_group_count; i++) {
-        if (s_group_start[i] <= s_channel) cur = i;
-        else break;
-    }
-    int next = cur + 1;
-    if (next >= s_group_count) next = 0;
+    int cur = group_of(s_channel);
+    if (cur < 0) cur = 0;
+    int next = (cur + delta + s_group_count) % s_group_count;
     int ch = s_group_start[next];
     s_channel = ch;
-    ESP_LOGI(TAG, "BOOT 短按 -> 组[%d/%d] %s, 频道 %d: %s",
+    ESP_LOGI(TAG, "BOOT 切组 -> 组[%d/%d] %s, 频道 %d: %s",
              next + 1, s_group_count, s_group_names[next], ch, s_channel_names[ch]);
+    return next;
 }
 
 /* ---------- 频道 OSD ---------- */
@@ -391,6 +395,26 @@ static void osd_show_channel(int ch)
     ESP_LOGI(TAG, "OSD: %s", text);
 }
 
+/* 按键动作反馈：统一在左上角显示 1.8 秒 */
+static void osd_action_group(const char* label, int g)
+{
+    char t[64];
+    if (g >= 0 && s_group_names[g][0])
+        snprintf(t, sizeof(t), "%s [%s]", label, s_group_names[g]);
+    else
+        snprintf(t, sizeof(t), "%s", label);
+    osd_show_action(t);
+    ESP_LOGI(TAG, "动作 OSD: %s", t);
+}
+
+static void osd_action_volume(const char* label, int v)
+{
+    char t[48];
+    snprintf(t, sizeof(t), "%s %d%%", label, v);
+    osd_show_action(t);
+    ESP_LOGI(TAG, "动作 OSD: %s", t);
+}
+
 static void key_task(void* arg)
 {
     const uint32_t LONG_MS = 800;     // 长按阈值
@@ -416,23 +440,34 @@ static void key_task(void* arg)
                 if (!k->long_fired && now - k->press_ms >= LONG_MS) {
                     k->long_fired = true;
                     k->last_repeat_ms = now;
-                    if (k->id == 1) volume_step(VOL_STEP);        // VOL+ 长按：音量+
-                    else if (k->id == 0) volume_step(-VOL_STEP);  // VOL- 长按：音量-
-                    else { s_muted = !s_muted; ESP_LOGI(TAG, "BOOT 长按: %s", s_muted ? "静音" : "取消静音"); }
+                    if (k->id == 1) {
+                        osd_action_volume("音量+", volume_step(VOL_STEP));
+                    } else if (k->id == 0) {
+                        osd_action_volume("音量-", volume_step(-VOL_STEP));
+                    } else {
+                        osd_action_group("上一组", switch_group(-1));  // BOOT 长按：上一组
+                    }
                 } else if (k->long_fired && now - k->last_repeat_ms >= REPEAT_MS) {
                     k->last_repeat_ms = now;
-                    if (k->id == 1) volume_step(VOL_STEP);
-                    else if (k->id == 0) volume_step(-VOL_STEP);
+                    if (k->id == 1) osd_action_volume("音量+", volume_step(VOL_STEP));
+                    else if (k->id == 0) osd_action_volume("音量-", volume_step(-VOL_STEP));
+                    // BOOT 长按只切一次组，不随 REPEAT_MS 连续跳组
                 }
             } else if (!down && k->pressed) {
                 // 松开
                 k->pressed = false;
                 if (!k->long_fired) {
-                    // 短按：BOOT 切换频道组，VOL+ 下一台，VOL- 上一台
                     if (k->id == -1) {
-                        switch_group_next();
+                        osd_action_group("下一组", switch_group(1));   // BOOT 短按：下一组
+                    } else if (k->id == 1) {
+                        switch_channel(1);                             // VOL+ 短按：下一频道
+                        osd_show_action("下一频道");
+                        ESP_LOGI(TAG, "动作 OSD: 下一频道");
                     } else {
-                        switch_channel(k->id);
+                        // 修复：旧代码把按键 id(0) 当作换台步长，switch_channel(0) 什么都不做
+                        switch_channel(-1);                            // VOL- 短按：上一频道
+                        osd_show_action("上一频道");
+                        ESP_LOGI(TAG, "动作 OSD: 上一频道");
                     }
                 }
             }
@@ -452,7 +487,7 @@ static void keys_init(void)
     gpio_config(&cfg);
     volume_load();
     xTaskCreate(key_task, "key_task", 2048, NULL, 5, NULL);
-    ESP_LOGI(TAG, "按键就绪: BOOT=GPIO%d VOL+=GPIO%d VOL-=GPIO%d | 短按: BOOT切组/VOL换台 | 长按: VOL调音量/BOOT静音",
+    ESP_LOGI(TAG, "按键就绪: BOOT=GPIO%d VOL+=GPIO%d VOL-=GPIO%d | 短按: BOOT下一组/VOL±换台 | 长按: VOL±调音量/BOOT上一组",
              PIN_KEY_BOOT, PIN_KEY_VOLUP, PIN_KEY_VOLDN);
 }
 
@@ -460,7 +495,7 @@ static void keys_init(void)
 static bool fetch_channels(void)
 {
     char url[128];
-    snprintf(url, sizeof(url), "%s/api/channels", TV_SERVER_URL);
+    snprintf(url, sizeof(url), "%s%s", TV_SERVER_URL, CHANNELS_URL_SUFFIX);
     esp_http_client_config_t cfg = {
         .url = url,
         .timeout_ms = 8000,
@@ -471,10 +506,10 @@ static bool fetch_channels(void)
     if (err != ESP_OK) { esp_http_client_cleanup(client); return false; }
     esp_http_client_fetch_headers(client);
 
-    // 频道列表约 14KB，直接读进 PSRAM 一次性解析（设备有 8MB PSRAM，足够）。
+    // 全量列表约 258KB，直接读进 PSRAM 一次性解析（设备有 8MB PSRAM，足够）。
     // 服务端 json.dumps 在冒号后带空格，也可能不带，两种都要兼容。
     int total = 0;
-    const int JSON_MAX = 64 * 1024;
+    const int JSON_MAX = CHANNELS_JSON_MAX;
     char* json = (char*)heap_caps_malloc(JSON_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!json) { esp_http_client_close(client); esp_http_client_cleanup(client); return false; }
     int wlen = 0;
@@ -586,7 +621,7 @@ static void video_task(void* arg)
             ESP_LOGI(TAG, "切换频道 %d: %s", last_ch,
                      (last_ch >= 0 && last_ch < s_channel_count) ? s_channel_names[last_ch] : "?");
             // 所有换台路径（VOL 短按、BOOT 切组、开机首播）都汇聚到这里。
-            // 同时切到「加载中」，直到首帧成功解码再改为「一切正常」。
+            // 同时切到「加载中」，首帧成功解码后清除（v9 起不再显示「一切正常」）。
             osd_set_status(OSD_ST_LOADING, "[加载中] 缓冲画面");
             osd_show_channel(last_ch);
         }
@@ -654,13 +689,11 @@ static void video_task(void* arg)
                     out_len <= LCD_WIDTH * LCD_HEIGHT * 2) {
                     io.outbuf = fb; io.out_size = out_len;
                     if (jpeg_dec_process(dec, &io) == JPEG_ERR_OK) {
-                        // 首帧到达：从「加载中 / 故障」切到「一切正常」（含电量），5 秒后消失
-                        if (osd_get_status() != OSD_ST_OK) {
-                            char ok[64];
-                            int pct = battery_level();
-                            snprintf(ok, sizeof(ok), "一切正常 电量%d%%", pct < 0 ? 0 : pct);
-                            osd_set_status(OSD_ST_OK, ok);
-                            ESP_LOGI(TAG, "OSD 状态: %s", ok);
+                        // 首帧到达：清掉「加载中 / 故障」。v9 起不显示
+                        // 「一切正常 电量NN%」，右上角电量常驻即可。
+                        if (osd_get_status() != OSD_ST_NONE) {
+                            osd_set_status(OSD_ST_NONE, "");
+                            ESP_LOGI(TAG, "首帧就绪，状态提示已清除");
                         }
                         osd_frame_enter();
                         memcpy(s_base_buf, fb, LCD_WIDTH * LCD_HEIGHT * 2);
@@ -675,7 +708,7 @@ static void video_task(void* arg)
             free(jpeg);
         }
         // 只有「非换台」导致的断流才报故障；换台时下一轮会重新置为「加载中」。
-        // 故障提示一直显示，直到重新出帧被「一切正常」覆盖。
+        // 故障提示一直显示，直到重新出帧被清除。
         if (s_channel == last_ch) {
             osd_set_status(OSD_ST_ERROR, "[故障] 无信号 换台");
         }
@@ -785,5 +818,5 @@ void tv_app_start(void)
 
     xTaskCreatePinnedToCore(video_task, "tv_video", 8192, NULL, 5, NULL, 1);
     xTaskCreatePinnedToCore(audio_task, "tv_audio", 6144, NULL, 5, NULL, 0);
-    ESP_LOGI(TAG, "纯电视播放器已启动。OSD: 加载中/故障常驻, 一切正常(含电量)5秒, 右上角电量常驻");
+    ESP_LOGI(TAG, "纯电视播放器已启动。OSD: 加载中/故障常驻, 动作提示1.8秒, 右上角电量常驻");
 }

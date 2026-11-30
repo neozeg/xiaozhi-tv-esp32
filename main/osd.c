@@ -1,5 +1,5 @@
 /**
- * OSD 叠加层：底部频道条 + 居中状态横幅 + 右上角电池电量。
+ * OSD 叠加层：底部频道条 + 居中状态横幅 + 左上角动作提示 + 右上角电池电量。
  *
  * 关键设计：
  *  - 纯电视版没有 LVGL，帧缓冲每帧被 JPEG 解码覆盖；OSD 只在渲染时叠加。
@@ -18,7 +18,9 @@
 #include "osd_font.h"
 
 #define OSD_CHANNEL_MS    3000   /* 底部频道条 3 秒 */
-#define OSD_OK_MS         5000   /* 「一切正常」5 秒 */
+#define OSD_ACTION_MS     1800   /* 左上角动作提示 1.8 秒 */
+#define OSD_ACTION_MAX_X  158    /* 动作条右边界，避开右上角电量 */
+#define OSD_OK_MS         5000   /* 保留给二次开发，v9 起固件不再设置 OK 横幅 */
 #define OSD_REFRESH_MS    200    /* 无帧时的补刷周期 */
 #define OSD_NO_FRAME_MS   350    /* 视频超过此时长没出帧，交给 osd_task 补刷 */
 #define OSD_BAR_H         26     /* 底部频道条高度 */
@@ -34,6 +36,7 @@
 #define COL_RED     0xF800
 #define COL_GREEN   0x07E0
 #define COL_GREY    0x8410
+#define COL_CYAN    0x07FF
 
 static SemaphoreHandle_t s_state_mux = NULL;
 static SemaphoreHandle_t s_frame_mux = NULL;
@@ -41,6 +44,8 @@ static SemaphoreHandle_t s_frame_mux = NULL;
 /* --- 受 s_state_mux 保护的状态 --- */
 static char          s_chan_text[96];
 static uint32_t      s_chan_until;
+static char          s_action_text[96];
+static uint32_t      s_action_until;
 static char          s_status_text[96];
 static osd_status_t  s_status = OSD_ST_NONE;
 static uint32_t      s_status_until;   /* 仅 OK 有效 */
@@ -61,6 +66,8 @@ void osd_init(void)
     s_state_mux = xSemaphoreCreateMutex();
     s_frame_mux = xSemaphoreCreateMutex();
     s_chan_text[0] = 0;
+    s_action_text[0] = 0;
+    s_action_until = 0;
     s_status_text[0] = 0;
 }
 
@@ -120,6 +127,16 @@ void osd_show(const char* text)
     xSemaphoreGive(s_state_mux);
 }
 
+/* 按键动作反馈：上一/下一频道、音量+/-、上一/下一组 */
+void osd_show_action(const char* text)
+{
+    if (!s_state_mux) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    snprintf(s_action_text, sizeof(s_action_text), "%s", text ? text : "");
+    s_action_until = now_ms() + OSD_ACTION_MS;
+    xSemaphoreGive(s_state_mux);
+}
+
 static bool active_until(uint32_t until)
 {
     return (int32_t)(now_ms() - until) < 0;
@@ -162,8 +179,7 @@ static uint32_t utf8_next(const char** pp)
     if ((s[0] & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 &&
         (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
         *pp += 4;
-        return ((uint32_t)(s[0] & 0x07) << 18) |
-               ((uint32_t)(s[1] & 0x3F) << 12) |
+        return ((uint32_t)(s[0] & 0x07) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) |
                ((uint32_t)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
     }
     *pp += 1;
@@ -265,7 +281,7 @@ static int draw_text(uint8_t* fb, int w, int h, int x, int y, const char* text, 
     return x;
 }
 
-/* ---------- 三个 OSD 区域 ---------- */
+/* ---------- 四个 OSD 区域 ---------- */
 
 static void draw_channel_bar(uint8_t* fb, int w, int h, const char* text)
 {
@@ -333,13 +349,41 @@ static void draw_battery(uint8_t* fb, int w, int h, int pct, bool charging)
     if (charging) draw_text(fb, w, h, tx + text_width(txt) + 1, 4, "+", COL_YELLOW);
 }
 
+/* 左上角动作提示：青色文字，1.8 秒后消失；右边界避开电量区 */
+static void draw_action(uint8_t* fb, int w, int h, const char* text)
+{
+    if (!text[0]) return;
+    int bw = text_width(text) + 12;
+    if (bw > OSD_ACTION_MAX_X - 2) bw = OSD_ACTION_MAX_X - 2;
+    dim_rect(fb, w, h, 2, 2, 2 + bw, 20);
+
+    const char* p = text;
+    int x = 6;
+    while (*p) {
+        uint32_t cp = utf8_next(&p);
+        if (!cp) break;
+        const osd_glyph_t* gl = find_glyph(cp);
+        if (!gl) gl = find_glyph('?');
+        if (!gl) continue;
+        if (x + gl->w > OSD_ACTION_MAX_X) break;
+        for (int row = 0; row < OSD_GLYPH_H; row++) {
+            uint16_t line = ((uint16_t)gl->bits[row * 2] << 8) | gl->bits[row * 2 + 1];
+            if (!line) continue;
+            for (int col = 0; col < gl->w; col++) {
+                if (line & (0x8000u >> col)) put_px(fb, w, h, x + col, 4 + row, COL_CYAN);
+            }
+        }
+        x += gl->w + 1;
+    }
+}
+
 /* ---------- 对外渲染入口 ---------- */
 
 void osd_render(uint8_t* fb, int width, int height)
 {
     /* 取状态快照，绘制期间不持 state 锁，避免阻塞换台/电池任务 */
-    char chan[96], stext[96];
-    uint32_t chan_until, st_until, st_since;
+    char chan[96], stext[96], action[96];
+    uint32_t chan_until, st_until, st_since, action_until;
     osd_status_t st;
     int pct;
     bool charging;
@@ -349,6 +393,8 @@ void osd_render(uint8_t* fb, int width, int height)
     snprintf(chan, sizeof(chan), "%s", s_chan_text);
     chan_until = s_chan_until;
     snprintf(stext, sizeof(stext), "%s", s_status_text);
+    snprintf(action, sizeof(action), "%s", s_action_text);
+    action_until = s_action_until;
     st = s_status;
     st_until = s_status_until;
     st_since = s_status_since;
@@ -361,10 +407,12 @@ void osd_render(uint8_t* fb, int width, int height)
 
     draw_channel_bar(fb, width, height, active_until(chan_until) ? chan : "");
     if (st_on) draw_banner(fb, width, height, st, stext, st_since, now);
+    if (active_until(action_until)) draw_action(fb, width, height, action);
 
 #if OSD_BATTERY_ALWAYS_ON
     draw_battery(fb, width, height, pct, charging);
 #else
-    if (st_on || active_until(chan_until)) draw_battery(fb, width, height, pct, charging);
+    if (st_on || active_until(chan_until) || active_until(action_until))
+        draw_battery(fb, width, height, pct, charging);
 #endif
 }
