@@ -20,6 +20,13 @@ ROOT = os.path.dirname(HERE)
 GLYPH_H = 16
 THRESHOLD = 110
 
+# 状态提示横幅 / 电量提示用到的固定字符。
+# 这些字不一定出现在频道名里，必须显式加入，否则烧录后会显示成 "?"。
+EXTRA_CHARS = (
+    "加载中连接读取频道列表缓冲画面正在重故障断开失败试卡住解码无信号换台一切常电量"
+    "充网络服器请已等待秒静音恢复启动就绪完成检测百分比"
+)
+
 
 def fetch_chars(base_url):
     # 显式禁用代理，避免 Windows 上的 HTTP_PROXY 导致 502
@@ -44,6 +51,7 @@ def main():
     # 基础 ASCII + OSD 固定符号，保证即使离线也能显示数字/字母
     chars = {chr(cp) for cp in range(0x20, 0x7F)}
     chars |= set("[]-?·")
+    chars |= set(EXTRA_CHARS)
     try:
         chars |= fetch_chars(args.url)
         with open(args.chars, "w", encoding="utf-8") as f:

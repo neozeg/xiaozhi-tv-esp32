@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.cc" "tv.c" "osd.c"
+    SRCS "main.cc" "tv.c" "osd.c" "battery.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp_wifi
@@ -7,6 +7,7 @@ idf_component_register(
         nvs_flash
         esp_event
         esp_lcd
+        esp_adc
         esp_driver_spi
         esp_driver_gpio
         esp_driver_i2s

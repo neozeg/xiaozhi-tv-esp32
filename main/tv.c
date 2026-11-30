@@ -30,7 +30,8 @@
 #include "esp_jpeg_common.h"
 #include "esp_jpeg_dec.h"
 
-#include "osd.h"          // 频道 OSD：[组]-[频道名]，3 秒后消失
+#include "osd.h"          // 频道条 / 状态横幅 / 右上角电量
+#include "battery.h"      // ADC2_CH6 电池电量 + GPIO38 充电状态
 
 #define TAG "TV"
 
@@ -74,7 +75,9 @@ static esp_lcd_panel_handle_t s_panel = NULL;
 static i2s_chan_handle_t s_tx_chan = NULL;
 static volatile int s_channel = 0;
 static volatile bool s_playing = true;
-static uint8_t* s_frame_buf = NULL;      // RGB565 PSRAM
+static uint8_t* s_frame_buf = NULL;      // RGB565 PSRAM（当前显示帧，含 OSD）
+static uint8_t* s_base_buf = NULL;       // 干净帧副本（无 OSD），无帧时用于补刷
+static volatile uint32_t s_last_frame_ms = 0;   // 最近一次成功出帧时间
 static uint16_t s_channel_count = 0;
 static char s_channel_names[CHANNEL_MAX][40];
 // 频道分组：服务端精简列表按 group 连续排列，记录每组首个频道 index 即可
@@ -115,6 +118,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t base, int32_t id, voi
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
+        osd_set_status(OSD_ST_ERROR, "[故障] WiFi断开 重连中");
         if (s_cred_count == 0) { esp_wifi_connect(); return; }
         s_retry_count++;
         if (s_retry_count >= WIFI_MAX_RETRY_PER_CRED) {
@@ -132,6 +136,9 @@ static void wifi_event_handler(void* arg, esp_event_base_t base, int32_t id, voi
         ESP_LOGI(TAG, "WiFi 已连接: %s, IP:" IPSTR,
                  s_creds[s_cred_index].ssid, IP2STR(&event->ip_info.ip));
         s_retry_count = 0;
+        if (osd_get_status() == OSD_ST_ERROR) {
+            osd_set_status(OSD_ST_LOADING, "[加载中] 正在重连");
+        }
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
     }
 }
@@ -229,7 +236,13 @@ static void lcd_init(void)
     s_frame_buf = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * 2 + 16,
                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     assert(s_frame_buf);
-    ESP_LOGI(TAG, "帧缓冲已分配(PSRAM): %p", s_frame_buf);
+    // 干净底图：无视频帧时（加载中/故障）从这里恢复再叠加 OSD，
+    // 否则反复叠加半透明黑底和文字会把静止画面越画越脏。
+    s_base_buf = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * 2,
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    assert(s_base_buf);
+    memset(s_base_buf, 0, LCD_WIDTH * LCD_HEIGHT * 2);
+    ESP_LOGI(TAG, "帧缓冲已分配(PSRAM): %p / 底图: %p", s_frame_buf, s_base_buf);
 }
 
 /* ============ I2S 音频 ============ */
@@ -413,7 +426,6 @@ static void key_task(void* arg)
                 }
             } else if (!down && k->pressed) {
                 // 松开
-                uint32_t held = now - k->press_ms;
                 k->pressed = false;
                 if (!k->long_fired) {
                     // 短按：BOOT 切换频道组，VOL+ 下一台，VOL- 上一台
@@ -573,8 +585,9 @@ static void video_task(void* arg)
             last_ch = s_channel;
             ESP_LOGI(TAG, "切换频道 %d: %s", last_ch,
                      (last_ch >= 0 && last_ch < s_channel_count) ? s_channel_names[last_ch] : "?");
-            // 所有换台路径（VOL 短按、BOOT 切组、开机首播）都汇聚到这里，
-            // 单点触发 OSD，显示「[组]-[频道名]」3 秒后自动消失。
+            // 所有换台路径（VOL 短按、BOOT 切组、开机首播）都汇聚到这里。
+            // 同时切到「加载中」，直到首帧成功解码再改为「一切正常」。
+            osd_set_status(OSD_ST_LOADING, "[加载中] 缓冲画面");
             osd_show_channel(last_ch);
         }
 
@@ -585,12 +598,14 @@ static void video_task(void* arg)
         esp_http_client_handle_t client = esp_http_client_init(&cfg);
         esp_http_client_set_header(client, "Accept", "application/octet-stream");
         if (esp_http_client_open(client, 0) != ESP_OK) {
+            osd_set_status(OSD_ST_ERROR, "[故障] 连接失败 重试中");
             esp_http_client_cleanup(client);
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
         if (esp_http_client_fetch_headers(client) < 0) {
             ESP_LOGW(TAG, "频道 %d 响应头超时", last_ch);
+            osd_set_status(OSD_ST_ERROR, "[故障] 画面卡住 重连中");
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
             vTaskDelay(pdMS_TO_TICKS(500));
@@ -609,6 +624,7 @@ static void video_task(void* arg)
         dcfg.rotate = JPEG_ROTATE_0D;
         dcfg.block_enable = false;
         if (jpeg_dec_open(&dcfg, &dec) != JPEG_ERR_OK) {
+            osd_set_status(OSD_ST_ERROR, "[故障] 解码失败 重试中");
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
             vTaskDelay(pdMS_TO_TICKS(1000));
@@ -638,14 +654,30 @@ static void video_task(void* arg)
                     out_len <= LCD_WIDTH * LCD_HEIGHT * 2) {
                     io.outbuf = fb; io.out_size = out_len;
                     if (jpeg_dec_process(dec, &io) == JPEG_ERR_OK) {
-                        // 帧缓冲每帧被解码覆盖，OSD 只在有效期内叠加，到期自然消失
+                        // 首帧到达：从「加载中 / 故障」切到「一切正常」（含电量），5 秒后消失
+                        if (osd_get_status() != OSD_ST_OK) {
+                            char ok[64];
+                            int pct = battery_level();
+                            snprintf(ok, sizeof(ok), "一切正常 电量%d%%", pct < 0 ? 0 : pct);
+                            osd_set_status(OSD_ST_OK, ok);
+                            ESP_LOGI(TAG, "OSD 状态: %s", ok);
+                        }
+                        osd_frame_enter();
+                        memcpy(s_base_buf, fb, LCD_WIDTH * LCD_HEIGHT * 2);
                         osd_render(fb, LCD_WIDTH, LCD_HEIGHT);
                         esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_WIDTH, LCD_HEIGHT, fb);
+                        osd_frame_leave();
+                        s_last_frame_ms = (uint32_t)(esp_timer_get_time() / 1000);
                         last_show = now;
                     }
                 }
             }
             free(jpeg);
+        }
+        // 只有「非换台」导致的断流才报故障；换台时下一轮会重新置为「加载中」。
+        // 故障提示一直显示，直到重新出帧被「一切正常」覆盖。
+        if (s_channel == last_ch) {
+            osd_set_status(OSD_ST_ERROR, "[故障] 无信号 换台");
         }
         jpeg_dec_close(dec);
         esp_http_client_close(client);
@@ -704,6 +736,24 @@ static void audio_task(void* arg)
 }
 
 /* ============ 启动 ============ */
+/* 无视频帧时补刷 OSD：从干净底图恢复后重新叠加并刷屏。
+ * 加载中/故障提示、动画省略号、故障计时、右上角电量因此在开机和卡流阶段
+ * 也能持续刷新 —— 用户能明确看到设备还在响应，而不是死机。 */
+static void osd_task(void* arg)
+{
+    uint8_t* fb = (uint8_t*)(((uintptr_t)s_frame_buf + 15) & ~15);
+    while (s_playing) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        if (!osd_need_refresh(s_last_frame_ms)) continue;
+        osd_frame_enter();
+        memcpy(fb, s_base_buf, LCD_WIDTH * LCD_HEIGHT * 2);
+        osd_render(fb, LCD_WIDTH, LCD_HEIGHT);
+        esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_WIDTH, LCD_HEIGHT, fb);
+        osd_frame_leave();
+    }
+    vTaskDelete(NULL);
+}
+
 void tv_app_start(void)
 {
     // NVS（沿用已有分区，WiFi 配置已持久化在里面）
@@ -714,21 +764,26 @@ void tv_app_start(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    wifi_init();
+    // 屏幕先于 WiFi 初始化：连 WiFi 的几十秒里就能显示「[加载中] 连接WiFi」
     lcd_init();
+    osd_init();
+    battery_init();
+    esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_WIDTH, LCD_HEIGHT, s_base_buf); // 清屏为黑
+    xTaskCreatePinnedToCore(osd_task, "tv_osd", 4096, NULL, 4, NULL, 0);
+
+    osd_set_status(OSD_ST_LOADING, "[加载中] 连接WiFi");
+    wifi_init();
     audio_init();
     keys_init();
 
-    // 清屏为黑
-    esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_WIDTH, LCD_HEIGHT,
-                              heap_caps_calloc(LCD_WIDTH * LCD_HEIGHT, 2, MALLOC_CAP_SPIRAM));
-
+    osd_set_status(OSD_ST_LOADING, "[加载中] 读取频道列表");
     if (!fetch_channels()) {
         ESP_LOGE(TAG, "无法获取频道列表，将尝试直接播放 0 台");
+        osd_set_status(OSD_ST_ERROR, "[故障] 频道列表失败");
         s_channel_count = 1;
     }
 
     xTaskCreatePinnedToCore(video_task, "tv_video", 8192, NULL, 5, NULL, 1);
     xTaskCreatePinnedToCore(audio_task, "tv_audio", 6144, NULL, 5, NULL, 0);
-    ESP_LOGI(TAG, "纯电视播放器已启动。短按 VOL+/- 换台、BOOT 切组；长按 VOL+/- 调音量、BOOT 静音");
+    ESP_LOGI(TAG, "纯电视播放器已启动。OSD: 加载中/故障常驻, 一切正常(含电量)5秒, 右上角电量常驻");
 }
