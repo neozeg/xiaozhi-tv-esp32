@@ -107,6 +107,7 @@ docs/
 
 ## 已知坑（改代码前先看）
 
+- **失效直播源会让设备"假死"**：服务端对拉不到流的频道会建立 HTTP 连接但不发帧。若 `read_exact()` 直接阻塞在 `esp_http_client_read()`（旧版 `timeout_ms=20000`），`video_task` 无法感知 `s_channel` 变化，画面冻结、按键无效，看起来像死机。现在用 `VIDEO_HTTP_TIMEOUT_MS=1500` + 可中断的 `read_exact()`（每次读超时检查换台）+ `VIDEO_STALL_MS=5000` 连续无数据重连。音频任务同样处理。
 - JPEG 输出必须是 `JPEG_PIXEL_FORMAT_RGB565_BE`；用 LE 会花屏（集成版经 LVGL `COLOR_16_SWAP` 中转才用 LE）。
 - 频道列表 JSON 里 `"name": "..."` 冒号后可能有空格，解析要跳过空白。
 - 频道列表响应不能太大，服务端已限制 200 条，见服务端 README。

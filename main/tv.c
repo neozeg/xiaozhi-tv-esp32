@@ -63,6 +63,11 @@
 #define CHANNEL_MAX     200
 #define GROUP_MAX       64
 #define FRAME_MIN_MS    80   // 最高约 12fps
+// 部分直播源失效时，服务端会建立 HTTP 连接却迟迟不发帧（ffmpeg 拉不到流）。
+// 旧版 timeout_ms=20000 让 video_task 卡在 esp_http_client_read 里，
+// 期间无法感知 s_channel 变化：画面冻结、按键无效，看起来像死机。
+#define VIDEO_HTTP_TIMEOUT_MS 1500   // 单次 socket read 超时（换台响应上限）
+#define VIDEO_STALL_MS        5000   // 连续无数据判定为卡流，主动重连
 
 /* ---------- 全局状态 ---------- */
 static esp_lcd_panel_handle_t s_panel = NULL;
@@ -529,13 +534,30 @@ static bool fetch_channels(void)
 }
 
 /* ============ 视频任务 ============ */
-static bool read_exact(esp_http_client_handle_t client, uint8_t* dst, int len)
+/* 可中断的精确读取。
+ * - esp_http_client_read 在服务端无数据时会因 timeout_ms 返回 -1，不能立刻判定断线，
+ *   否则切台首帧慢（部分源 2~3 秒）会被误杀；改用连续无数据时长 VIDEO_STALL_MS 判定。
+ * - 每次读超时都检查 s_channel，换台后最多一个超时周期就能退出，按键不再被卡住。
+ * - r == 0 表示对端关闭连接，立即返回。
+ */
+static bool read_exact(esp_http_client_handle_t client, uint8_t* dst, int len, int ch)
 {
     int off = 0;
+    uint32_t last_data = (uint32_t)(esp_timer_get_time() / 1000);
     while (off < len) {
         int r = esp_http_client_read(client, (char*)dst + off, len - off);
-        if (r <= 0) return false;
-        off += r;
+        if (r > 0) {
+            off += r;
+            last_data = (uint32_t)(esp_timer_get_time() / 1000);
+            continue;
+        }
+        if (r == 0) return false;                 // 对端关闭
+        if (s_channel != ch) return false;        // 换台：立刻放弃当前流
+        uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+        if (now - last_data >= VIDEO_STALL_MS) {
+            ESP_LOGW(TAG, "频道 %d 连续 %dms 无数据，重连", ch, VIDEO_STALL_MS);
+            return false;
+        }
     }
     return true;
 }
@@ -549,7 +571,8 @@ static void video_task(void* arg)
     while (s_playing) {
         if (s_channel != last_ch) {
             last_ch = s_channel;
-            ESP_LOGI(TAG, "切换频道 %d: %s", last_ch, s_channel_names[last_ch]);
+            ESP_LOGI(TAG, "切换频道 %d: %s", last_ch,
+                     (last_ch >= 0 && last_ch < s_channel_count) ? s_channel_names[last_ch] : "?");
             // 所有换台路径（VOL 短按、BOOT 切组、开机首播）都汇聚到这里，
             // 单点触发 OSD，显示「[组]-[频道名]」3 秒后自动消失。
             osd_show_channel(last_ch);
@@ -558,7 +581,7 @@ static void video_task(void* arg)
         char url[128];
         snprintf(url, sizeof(url), "%s/video/%d", TV_SERVER_URL, s_channel);
 
-        esp_http_client_config_t cfg = { .url = url, .timeout_ms = 20000, .buffer_size = 4096 };
+        esp_http_client_config_t cfg = { .url = url, .timeout_ms = VIDEO_HTTP_TIMEOUT_MS, .buffer_size = 4096 };
         esp_http_client_handle_t client = esp_http_client_init(&cfg);
         esp_http_client_set_header(client, "Accept", "application/octet-stream");
         if (esp_http_client_open(client, 0) != ESP_OK) {
@@ -566,7 +589,13 @@ static void video_task(void* arg)
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
-        esp_http_client_fetch_headers(client);
+        if (esp_http_client_fetch_headers(client) < 0) {
+            ESP_LOGW(TAG, "频道 %d 响应头超时", last_ch);
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
 
         jpeg_dec_handle_t dec = NULL;
         jpeg_dec_config_t dcfg;
@@ -588,13 +617,13 @@ static void video_task(void* arg)
 
         while (s_playing && s_channel == last_ch) {
             uint8_t header[4];
-            if (!read_exact(client, header, 4)) break;
+            if (!read_exact(client, header, 4, last_ch)) break;
             uint32_t jlen = ((uint32_t)header[0] << 24) | ((uint32_t)header[1] << 16) |
                             ((uint32_t)header[2] << 8) | header[3];
             if (jlen < 100 || jlen > 120 * 1024) break;
             uint8_t* jpeg = malloc(jlen);
             if (!jpeg) break;
-            if (!read_exact(client, jpeg, jlen)) { free(jpeg); break; }
+            if (!read_exact(client, jpeg, jlen, last_ch)) { free(jpeg); break; }
 
             uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
             if (now - last_show < FRAME_MIN_MS) { free(jpeg); continue; }
@@ -636,7 +665,7 @@ static void audio_task(void* arg)
         last_ch = s_channel;
         char url[128];
         snprintf(url, sizeof(url), "%s/audio/%d", TV_SERVER_URL, s_channel);
-        esp_http_client_config_t cfg = { .url = url, .timeout_ms = 20000, .buffer_size = 2048 };
+        esp_http_client_config_t cfg = { .url = url, .timeout_ms = 3000, .buffer_size = 2048 };
         esp_http_client_handle_t client = esp_http_client_init(&cfg);
         if (esp_http_client_open(client, 0) != ESP_OK) {
             esp_http_client_cleanup(client);
@@ -646,9 +675,16 @@ static void audio_task(void* arg)
         esp_http_client_fetch_headers(client);
 
         int16_t buf[1200];  // 100ms @ 24kHz
+        uint32_t audio_last = (uint32_t)(esp_timer_get_time() / 1000);
         while (s_playing && s_channel == last_ch) {
             int r = esp_http_client_read(client, (char*)buf, sizeof(buf));
-            if (r <= 0) break;
+            if (r > 0) {
+                audio_last = (uint32_t)(esp_timer_get_time() / 1000);
+            } else {
+                if (r == 0 || s_channel != last_ch) break;
+                if ((uint32_t)(esp_timer_get_time() / 1000) - audio_last >= VIDEO_STALL_MS) break;
+                continue;
+            }
             // 设备端本地音量增益：服务端给满幅 PCM，这里按 s_volume% 缩放，长按实时生效
             int vol = s_muted ? 0 : s_volume;
             if (vol < 100) {
