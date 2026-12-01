@@ -33,6 +33,7 @@
 
 #include "osd.h"          // 频道条 / 状态横幅 / 右上角电量
 #include "battery.h"      // ADC2_CH6 电池电量 + GPIO38 充电状态
+#include "boot_logo.h"    // 开机画面（RGB565 大端 const 数组，flash 直读）
 #include "ota.h"          // OTA 在线烧录 HTTP 服务 + 版本号
 
 #define TAG "TV"
@@ -278,7 +279,11 @@ static void lcd_init(void)
     s_base_buf = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * 2 + 64,
                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     assert(s_base_buf);
-    memset(s_base_buf, 0, LCD_WIDTH * LCD_HEIGHT * 2);
+    uint8_t* base_al = (uint8_t*)(((uintptr_t)s_base_buf + 63) & ~63);
+    memset(base_al, 0, LCD_WIDTH * LCD_HEIGHT * 2);
+    // 开机画面：logo 已按 RGB565 大端 baked 进 flash，直接拷入底图，
+    // 开机即显示，状态横幅（加载中/连接WiFi）叠加其上，首帧视频到来后被覆盖。
+    memcpy(base_al, s_boot_logo, sizeof(s_boot_logo));
     ESP_LOGI(TAG, "帧缓冲已分配(PSRAM): %p / 底图: %p", s_frame_buf, s_base_buf);
 }
 
@@ -854,7 +859,7 @@ void tv_app_start(void)
     lcd_init();
     osd_init();
     battery_init();
-    // 清屏为黑：底图指针也按 64 对齐后再交给 lcd_flush（psram_dma_direct 对齐要求）
+    // 首刷：显示开机画面（lcd_init 里已把 logo 拷入底图；指针按 64 对齐）
     lcd_flush((uint8_t*)(((uintptr_t)s_base_buf + 63) & ~63));
     xTaskCreatePinnedToCore(osd_task, "tv_osd", 4096, NULL, 4, NULL, 0);
 
