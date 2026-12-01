@@ -34,7 +34,40 @@
 （namespace `wifi`，key `ssid`/`password` 及 `ssid1`/`password1`… 最多 10 组，逐组尝试）。
 请先用小智固件配好网，再烧录本程序；烧录时**不要擦除 NVS 分区**（0x9000）。
 
-分区表 `partitions.csv` 只有 nvs / phy_init / factory(2MB)，没有 assets 分区。
+分区表 `partitions.csv`：nvs / phy_init / otadata / **ota_0(4MB)** / **ota_1(4MB)**，没有 assets 分区。
+v10 起采用 OTA A/B 双 app 分区（无 factory 分区），app 分区各 4MB，NVS 仍在 0x9000 不受影响。
+
+## 在线升级（OTA，v10 起）
+
+固件内置 HTTP 升级服务，**刷一次 v10 之后不再需要 USB 烧录**：
+
+1. 设备开机连上 WiFi 后，串口打印升级地址，屏幕中间也会短暂显示 5 秒：
+
+   ```
+   OTA: OTA 升级地址: http://192.168.x.x/
+   ```
+
+2. 电脑浏览器打开 `http://<设备IP>/`，选择编译生成的 `xiaozhi_tv_standalone.bin`，点「开始升级」；
+   或命令行：`curl --data-binary @xiaozhi_tv_standalone.bin http://<设备IP>/api/ota`
+3. 设备屏幕显示 `[OTA] 升级中 NN%`，写完自动校验、切换启动分区并重启。
+
+接口：
+
+| 接口 | 说明 |
+|---|---|
+| `GET /` | 上传页面 |
+| `POST /api/ota` | 固件二进制（Content-Length = 文件大小） |
+| `GET /api/ota/status` | JSON：`{"version":"v10-ota","running":"ota_0","boot":"ota_0","busy":false}` |
+
+实现细节（`main/ota.c`）：
+
+- A/B 分区：当前运行的分区永远不被覆盖，升级写到另一个分区，`esp_ota_end` 校验
+  通过才 `esp_ota_set_boot_partition`；失败时旧固件原样保留，重新上传即可。
+- 升级期间 `ota_is_busy()` 为真，video/audio 任务暂停取流（避免擦写 Flash 时 XIP
+  卡顿、视频故障提示覆盖进度条），OSD 由 `osd_task` 持续补刷 `[OTA] 升级中 NN%`。
+- 新分区首次启动处于 `PENDING_VERIFY`，`ota_init()` 会主动
+  `esp_ota_mark_app_valid_cancel_rollback()`，避免意外回滚。
+- 无鉴权，仅限可信局域网使用。固件版本号在 `main/ota.h` 的 `TV_FW_VERSION`，发版手工 +1。
 
 ## 编译与烧录
 
@@ -46,10 +79,22 @@ idf.py build
 idf.py -p <串口> flash monitor
 ```
 
+> **v10 分区表变了（factory → ota_0/ota_1）**：从 v9 及更早版本升级时，
+> `idf.py flash` 会自动写入 bootloader / 分区表 / `ota_data_initial.bin`(0x10000) / app(0x20000)，
+> NVS(0x9000) 不会被碰。手动 esptool 等价命令：
+>
+> ```bash
+> python -m esptool --chip esp32s3 --port COM4 --baud 921600 write_flash \
+>   0x0 bootloader.bin 0x8000 partition-table.bin 0x10000 ota_data_initial.bin 0x20000 xiaozhi_tv_standalone.bin
+> ```
+>
+> **app 必须写到 0x20000（ota_0），otadata 必须写 0x10000**；沿用旧地址 0x10000 会把
+> 固件当成 otadata 覆盖掉，设备无法启动。之后升级都走上面的 OTA，不再动 USB。
+
 `sdkconfig.defaults` 已配好 OPI PSRAM、16MB Flash、240MHz、自定义分区表，
 无需手工 menuconfig。组件依赖只有 `espressif/esp_new_jpeg`（见 `main/idf_component.yml`），
 首次构建会自动下载到 `managed_components/`（不入库）。`main/CMakeLists.txt` 需要
-`esp_adc` 组件（电池采样）。
+`esp_adc`（电池采样）、`esp_http_server` + `app_update`（OTA）。
 
 ### 改服务器地址
 
@@ -135,6 +180,7 @@ main/
   tv.c / tv.h        WiFi、HTTP 拉流、JPEG 解码、刷屏、I2S、按键、OSD 状态迁移
   osd.c / osd.h      频道条 / 状态横幅 / 动作提示 / 电量绘制、互斥锁、无帧补刷判定
   battery.c / h      ADC2_CH6 + GPIO38 电量轮询
+  ota.c / ota.h      OTA 在线烧录 HTTP 服务（A/B 分区切换、进度 OSD、版本接口）
   osd_font.h         生成的点阵字库
   CMakeLists.txt / idf_component.yml
 tools/
@@ -145,6 +191,7 @@ docs/
 
 ## 已知坑（改代码前先看）
 
+- **画面上下分裂（上半在变、下半卡住）= SPI DMA 撕裂**：`esp_lcd_panel_draw_bitmap()` 只是把传输挂进 DMA 队列就返回，若不等传输完成就复用/覆盖帧缓冲，DMA 发到一半的帧会上下两截来自不同画面。v10 起 `lcd_flush()` 注册 `on_color_trans_done` 回调，刷屏后用信号量等 DMA 真正发完（约 23ms）才释放 frame 锁。所有刷屏点必须走 `lcd_flush()`，不要直接调 `esp_lcd_panel_draw_bitmap()`。
 - **失效直播源会让设备"假死"**：服务端对拉不到流的频道会建立 HTTP 连接但不发帧。若 `read_exact()` 直接阻塞在 `esp_http_client_read()`（旧版 `timeout_ms=20000`），`video_task` 无法感知 `s_channel` 变化，画面冻结、按键无效。现在用 `VIDEO_HTTP_TIMEOUT_MS=1500` + 可中断的 `read_exact()` + `VIDEO_STALL_MS=5000` 连续无数据重连；音频任务同样处理。
 - **无帧时不能反复叠加 OSD**：半透明黑底和文字会在静止画面上累积变脏，必须先 `memcpy(fb, s_base_buf, …)` 从干净底图恢复。
 - JPEG 输出必须是 `JPEG_PIXEL_FORMAT_RGB565_BE`；用 LE 会花屏。RGB565_BE 做半透明混合读回要按 `(fb[i]<<8)|fb[i+1]`。

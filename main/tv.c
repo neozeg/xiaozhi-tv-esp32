@@ -9,6 +9,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "freertos/event_groups.h"
 #include "esp_log.h"
 #include "esp_err.h"
@@ -32,6 +33,7 @@
 
 #include "osd.h"          // 频道条 / 状态横幅 / 右上角电量
 #include "battery.h"      // ADC2_CH6 电池电量 + GPIO38 充电状态
+#include "ota.h"          // OTA 在线烧录 HTTP 服务 + 版本号
 
 #define TAG "TV"
 
@@ -77,6 +79,8 @@
 
 /* ---------- 全局状态 ---------- */
 static esp_lcd_panel_handle_t s_panel = NULL;
+static esp_lcd_panel_io_handle_t s_lcd_io = NULL;   // 用于刷屏后等待 SPI DMA 传输完成
+static SemaphoreHandle_t s_lcd_done = NULL;         // DMA 传输完成信号（回调 ISR 给出）
 static i2s_chan_handle_t s_tx_chan = NULL;
 static volatile int s_channel = 0;
 static volatile bool s_playing = true;
@@ -192,6 +196,16 @@ static void wifi_init(void)
 }
 
 /* ============ LCD ============ */
+/* SPI DMA 传完一帧的中断回调，在 ISR 上下文给出完成信号 */
+static bool IRAM_ATTR lcd_trans_done_cb(esp_lcd_panel_io_handle_t io,
+                                        esp_lcd_panel_io_event_data_t* edata,
+                                        void* user_ctx)
+{
+    BaseType_t need_yield = pdFALSE;
+    if (s_lcd_done) xSemaphoreGiveFromISR(s_lcd_done, &need_yield);
+    return need_yield == pdTRUE;
+}
+
 static void lcd_init(void)
 {
     ESP_LOGI(TAG, "初始化 ST7789 240x240 SPI 屏");
@@ -217,6 +231,16 @@ static void lcd_init(void)
         .trans_queue_depth = 4,
     };
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_SPI_HOST, &io_config, &io));
+    s_lcd_io = io;   // 保存句柄
+
+    // 注册 DMA 完成回调：刷屏后帧缓冲不能马上被覆盖，必须等 SPI 把整帧发完。
+    // 否则 draw_bitmap 异步返回 → 下一帧 memcpy 覆盖同一块 PSRAM → DMA 发到一半的
+    // 帧上下两截来自不同画面，即「上半部分变化、下半部分卡住」的画面分裂。
+    s_lcd_done = xSemaphoreCreateBinary();
+    esp_lcd_panel_io_callbacks_t cbs = {
+        .on_color_trans_done = lcd_trans_done_cb,
+    };
+    ESP_ERROR_CHECK(esp_lcd_panel_io_register_event_callbacks(io, &cbs, NULL));
 
     esp_lcd_panel_dev_config_t panel_config = {
         .reset_gpio_num = PIN_LCD_RST,
@@ -248,6 +272,19 @@ static void lcd_init(void)
     assert(s_base_buf);
     memset(s_base_buf, 0, LCD_WIDTH * LCD_HEIGHT * 2);
     ESP_LOGI(TAG, "帧缓冲已分配(PSRAM): %p / 底图: %p", s_frame_buf, s_base_buf);
+}
+
+/* 刷屏：draw_bitmap 只是把传输挂到 SPI DMA 队列就立即返回，
+ * 若此刻 frame 锁释放、下一帧 memcpy 覆盖同一块 buffer，DMA 只发出去一半旧帧、
+ * 另一半变成新帧 —— 表现为「上半部分在变、下半部分卡住」的画面分裂。
+ * 因此刷屏后必须等 DMA 传输真正完成，再让调用方释放 frame 锁 / 复用 buffer。
+ * 240*240*2=115200 字节 @40MHz 约 23ms，等一帧远小于帧间隔，不影响帧率。 */
+static void lcd_flush(const uint8_t* fb)
+{
+    esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_WIDTH, LCD_HEIGHT, fb);
+    // 等待 DMA 真正把这一帧发完，之后调用方才释放 frame 锁 / 复用 buffer。
+    // 240*240*2=115200 字节 @40MHz 约 23ms，远小于帧间隔，不影响帧率。
+    if (s_lcd_done) xSemaphoreTake(s_lcd_done, pdMS_TO_TICKS(100));
 }
 
 /* ============ I2S 音频 ============ */
@@ -616,6 +653,12 @@ static void video_task(void* arg)
     uint32_t last_show = 0;
 
     while (s_playing) {
+        // OTA 升级期间暂停取流：擦写 Flash 会卡住 XIP 取指，且视频故障提示
+        // 会覆盖 OTA 进度条。交给 osd_task 持续刷新 OTA 状态即可。
+        if (ota_is_busy()) {
+            vTaskDelay(pdMS_TO_TICKS(300));
+            continue;
+        }
         if (s_channel != last_ch) {
             last_ch = s_channel;
             ESP_LOGI(TAG, "切换频道 %d: %s", last_ch,
@@ -666,7 +709,7 @@ static void video_task(void* arg)
             continue;
         }
 
-        while (s_playing && s_channel == last_ch) {
+        while (s_playing && s_channel == last_ch && !ota_is_busy()) {
             uint8_t header[4];
             if (!read_exact(client, header, 4, last_ch)) break;
             uint32_t jlen = ((uint32_t)header[0] << 24) | ((uint32_t)header[1] << 16) |
@@ -698,7 +741,7 @@ static void video_task(void* arg)
                         osd_frame_enter();
                         memcpy(s_base_buf, fb, LCD_WIDTH * LCD_HEIGHT * 2);
                         osd_render(fb, LCD_WIDTH, LCD_HEIGHT);
-                        esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_WIDTH, LCD_HEIGHT, fb);
+                        lcd_flush(fb);
                         osd_frame_leave();
                         s_last_frame_ms = (uint32_t)(esp_timer_get_time() / 1000);
                         last_show = now;
@@ -707,9 +750,9 @@ static void video_task(void* arg)
             }
             free(jpeg);
         }
-        // 只有「非换台」导致的断流才报故障；换台时下一轮会重新置为「加载中」。
-        // 故障提示一直显示，直到重新出帧被清除。
-        if (s_channel == last_ch) {
+        // 只有「非换台、非 OTA」导致的断流才报故障；换台时下一轮会重新置为「加载中」。
+        // OTA 期间不要覆盖升级进度提示。
+        if (s_channel == last_ch && !ota_is_busy()) {
             osd_set_status(OSD_ST_ERROR, "[故障] 无信号 换台");
         }
         jpeg_dec_close(dec);
@@ -742,6 +785,8 @@ static void audio_task(void* arg)
         int16_t buf[1200];  // 100ms @ 24kHz
         uint32_t audio_last = (uint32_t)(esp_timer_get_time() / 1000);
         while (s_playing && s_channel == last_ch) {
+            // OTA 擦写 Flash 期间不读流，让出网络与 CPU；连接保留，结束后续播
+            if (ota_is_busy()) { vTaskDelay(pdMS_TO_TICKS(300)); continue; }
             int r = esp_http_client_read(client, (char*)buf, sizeof(buf));
             if (r > 0) {
                 audio_last = (uint32_t)(esp_timer_get_time() / 1000);
@@ -781,7 +826,7 @@ static void osd_task(void* arg)
         osd_frame_enter();
         memcpy(fb, s_base_buf, LCD_WIDTH * LCD_HEIGHT * 2);
         osd_render(fb, LCD_WIDTH, LCD_HEIGHT);
-        esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_WIDTH, LCD_HEIGHT, fb);
+        lcd_flush(fb);
         osd_frame_leave();
     }
     vTaskDelete(NULL);
@@ -801,11 +846,12 @@ void tv_app_start(void)
     lcd_init();
     osd_init();
     battery_init();
-    esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_WIDTH, LCD_HEIGHT, s_base_buf); // 清屏为黑
+    lcd_flush(s_base_buf); // 清屏为黑
     xTaskCreatePinnedToCore(osd_task, "tv_osd", 4096, NULL, 4, NULL, 0);
 
     osd_set_status(OSD_ST_LOADING, "[加载中] 连接WiFi");
     wifi_init();
+    ota_init();           // WiFi 就绪后启动在线升级服务（串口/OSD 会显示升级地址）
     audio_init();
     keys_init();
 

@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.cc" "tv.c" "osd.c" "battery.c"
+    SRCS "main.cc" "tv.c" "osd.c" "battery.c" "ota.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp_wifi
@@ -14,5 +14,7 @@ idf_component_register(
         esp_timer
         esp_new_jpeg
         esp_http_client
+        esp_http_server
+        app_update
         esp_psram
 )
