@@ -229,6 +229,13 @@ static void lcd_init(void)
         .lcd_param_bits = 8,
         .spi_mode = 3,
         .trans_queue_depth = 4,
+        .flags = {
+            // GDMA 直接从 PSRAM 帧缓冲取数。不开启时驱动每次刷屏都要在内部 RAM
+            // 临时分配 115KB DMA 缓冲再 memcpy，v10 加入 HTTP 服务后内部 RAM 紧张，
+            // 分配失败会导致整屏刷不出去（spicommon: Failed to allocate priv TX buffer）。
+            // 开启后要求帧缓冲满足 PSRAM EDMA/cache 对齐（这里统一按 64 字节对齐）。
+            .psram_dma_direct = 1,
+        },
     };
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_SPI_HOST, &io_config, &io));
     s_lcd_io = io;   // 保存句柄
@@ -261,13 +268,14 @@ static void lcd_init(void)
     gpio_config(&bl);
     gpio_set_level(PIN_LCD_BL, 1);
 
-    // 帧缓冲：PSRAM，16 字节对齐（JPEG 解码要求）
-    s_frame_buf = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * 2 + 16,
+    // 帧缓冲：PSRAM，64 字节对齐（psram_dma_direct 要求 EDMA/cache 对齐，JPEG 解码的 16 对齐自然满足）
+    s_frame_buf = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * 2 + 64,
                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     assert(s_frame_buf);
     // 干净底图：无视频帧时（加载中/故障）从这里恢复再叠加 OSD，
     // 否则反复叠加半透明黑底和文字会把静止画面越画越脏。
-    s_base_buf = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * 2,
+    // 同样 64 对齐：开机清屏也走 lcd_flush（psram_dma_direct 路径）。
+    s_base_buf = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * 2 + 64,
                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     assert(s_base_buf);
     memset(s_base_buf, 0, LCD_WIDTH * LCD_HEIGHT * 2);
@@ -648,7 +656,7 @@ static bool read_exact(esp_http_client_handle_t client, uint8_t* dst, int len, i
 
 static void video_task(void* arg)
 {
-    uint8_t* fb = (uint8_t*)(((uintptr_t)s_frame_buf + 15) & ~15);
+    uint8_t* fb = (uint8_t*)(((uintptr_t)s_frame_buf + 63) & ~63);
     int last_ch = -1;
     uint32_t last_show = 0;
 
@@ -819,7 +827,7 @@ static void audio_task(void* arg)
  * 也能持续刷新 —— 用户能明确看到设备还在响应，而不是死机。 */
 static void osd_task(void* arg)
 {
-    uint8_t* fb = (uint8_t*)(((uintptr_t)s_frame_buf + 15) & ~15);
+    uint8_t* fb = (uint8_t*)(((uintptr_t)s_frame_buf + 63) & ~63);
     while (s_playing) {
         vTaskDelay(pdMS_TO_TICKS(100));
         if (!osd_need_refresh(s_last_frame_ms)) continue;
@@ -846,7 +854,8 @@ void tv_app_start(void)
     lcd_init();
     osd_init();
     battery_init();
-    lcd_flush(s_base_buf); // 清屏为黑
+    // 清屏为黑：底图指针也按 64 对齐后再交给 lcd_flush（psram_dma_direct 对齐要求）
+    lcd_flush((uint8_t*)(((uintptr_t)s_base_buf + 63) & ~63));
     xTaskCreatePinnedToCore(osd_task, "tv_osd", 4096, NULL, 4, NULL, 0);
 
     osd_set_status(OSD_ST_LOADING, "[加载中] 连接WiFi");

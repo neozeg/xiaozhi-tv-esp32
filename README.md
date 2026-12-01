@@ -192,6 +192,7 @@ docs/
 ## 已知坑（改代码前先看）
 
 - **画面上下分裂（上半在变、下半卡住）= SPI DMA 撕裂**：`esp_lcd_panel_draw_bitmap()` 只是把传输挂进 DMA 队列就返回，若不等传输完成就复用/覆盖帧缓冲，DMA 发到一半的帧会上下两截来自不同画面。v10 起 `lcd_flush()` 注册 `on_color_trans_done` 回调，刷屏后用信号量等 DMA 真正发完（约 23ms）才释放 frame 锁。所有刷屏点必须走 `lcd_flush()`，不要直接调 `esp_lcd_panel_draw_bitmap()`。
+- **刷屏报 `spicommon_dma_setup_priv_buffer: Failed to allocate priv TX buffer`（整屏冻结）**：io_config 未开 `flags.psram_dma_direct` 时，驱动每次刷屏都要在**内部 RAM** 临时分配 115KB DMA 缓冲再 memcpy——平时勉强够用，v10 加入 HTTP 服务（httpd 任务栈 + lwIP 缓冲）后内部 RAM 紧张，连续分配失败、整屏刷不出去。修复：`.flags.psram_dma_direct = 1` 让 GDMA 直读 PSRAM（不再需要临时缓冲），同时**帧缓冲必须按 64 字节对齐**（PSRAM EDMA/cache 对齐要求，`heap_caps_malloc` 默认只有 8/16 对齐，代码里手动 `+63 & ~63`）。注意 IDF 6.1 的 `esp_lcd_panel_io_wait_all_done()` 已被移除，等 DMA 只能用 `on_color_trans_done` 回调。
 - **失效直播源会让设备"假死"**：服务端对拉不到流的频道会建立 HTTP 连接但不发帧。若 `read_exact()` 直接阻塞在 `esp_http_client_read()`（旧版 `timeout_ms=20000`），`video_task` 无法感知 `s_channel` 变化，画面冻结、按键无效。现在用 `VIDEO_HTTP_TIMEOUT_MS=1500` + 可中断的 `read_exact()` + `VIDEO_STALL_MS=5000` 连续无数据重连；音频任务同样处理。
 - **无帧时不能反复叠加 OSD**：半透明黑底和文字会在静止画面上累积变脏，必须先 `memcpy(fb, s_base_buf, …)` 从干净底图恢复。
 - JPEG 输出必须是 `JPEG_PIXEL_FORMAT_RGB565_BE`；用 LE 会花屏。RGB565_BE 做半透明混合读回要按 `(fb[i]<<8)|fb[i+1]`。
