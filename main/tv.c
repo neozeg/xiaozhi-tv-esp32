@@ -263,9 +263,14 @@ static void lcd_init(void)
     ESP_ERROR_CHECK(esp_lcd_panel_reset(s_panel));
     ESP_ERROR_CHECK(esp_lcd_panel_init(s_panel));
 #if LCD_ROTATE_CCW90
-    // 逆时针旋转 90°：MADCTL MV=1, MX=0, MY=1。
+    // 逆时针旋转 90°：MADCTL MV=1, MX=0, MY=1 (0xA0)。
+    // ST7789 内部 RAM 为 240x320，而面板只有 240 行可见。MV=1 时 CASET 变成行地址，
+    // MY=1 会让硬件把行地址反转成 (319 - CASET)。若 CASET 从 0 开始，前 80 个地址
+    // 落在物理行 240..319（面板外），只会显示画面右侧 160 列（即 2/3）。
+    // 因此把 CASET 起点偏移 80：CASET 80..319 -> 物理行 239..0，完整显示且方向仍为逆时针。
     ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(s_panel, true));
     ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel, false, true));
+    ESP_ERROR_CHECK(esp_lcd_panel_set_gap(s_panel, 80, 0));
 #endif
     ESP_ERROR_CHECK(esp_lcd_panel_invert_color(s_panel, true));
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(s_panel, true));
