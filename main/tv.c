@@ -47,6 +47,10 @@
 #define PIN_LCD_BL      13
 #define LCD_WIDTH       240
 #define LCD_HEIGHT      240
+// 屏幕方向：ST7789 MADCTL 的 MV(swap_xy)/MX/MY 组合。
+// 逆时针 90° = swap_xy(true) + mirror_x(false) + mirror_y(true)。
+// 240x240 正方形屏，旋转不改变帧缓冲尺寸，绘制代码无需改动。
+#define LCD_ROTATE_CCW90 1
 #define LCD_SPI_HOST    SPI3_HOST
 #define LCD_SPI_CLK     (40 * 1000 * 1000)
 
@@ -258,6 +262,11 @@ static void lcd_init(void)
     ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(io, &panel_config, &s_panel));
     ESP_ERROR_CHECK(esp_lcd_panel_reset(s_panel));
     ESP_ERROR_CHECK(esp_lcd_panel_init(s_panel));
+#if LCD_ROTATE_CCW90
+    // 逆时针旋转 90°：MADCTL MV=1, MX=0, MY=1。
+    ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(s_panel, true));
+    ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel, false, true));
+#endif
     ESP_ERROR_CHECK(esp_lcd_panel_invert_color(s_panel, true));
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(s_panel, true));
 
@@ -269,21 +278,23 @@ static void lcd_init(void)
     gpio_config(&bl);
     gpio_set_level(PIN_LCD_BL, 1);
 
-    // 帧缓冲：PSRAM，64 字节对齐（psram_dma_direct 要求 EDMA/cache 对齐，JPEG 解码的 16 对齐自然满足）
-    s_frame_buf = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * 2 + 64,
-                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    assert(s_frame_buf);
+    // 帧缓冲：PSRAM，64 字节对齐（psram_dma_direct 要求 EDMA/cache 对齐，JPEG 解码的 16 对齐自然满足）。
+    // 注意：malloc 多申请 64 字节后立刻把指针本身对齐——所有使用点必须用同一个指针，
+    // 否则「首刷用对齐地址、osd 补刷用原始地址」会让画面整体横移几十像素（开机 logo 看似不居中）。
+    uint8_t* fb_raw = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * 2 + 64,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    assert(fb_raw);
+    s_frame_buf = (uint8_t*)(((uintptr_t)fb_raw + 63) & ~63);
     // 干净底图：无视频帧时（加载中/故障）从这里恢复再叠加 OSD，
-    // 否则反复叠加半透明黑底和文字会把静止画面越画越脏。
-    // 同样 64 对齐：开机清屏也走 lcd_flush（psram_dma_direct 路径）。
-    s_base_buf = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * 2 + 64,
-                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    assert(s_base_buf);
-    uint8_t* base_al = (uint8_t*)(((uintptr_t)s_base_buf + 63) & ~63);
-    memset(base_al, 0, LCD_WIDTH * LCD_HEIGHT * 2);
+    // 否则反复叠加半透明黑底和文字会把静止画面越画越脏。同样 64 对齐。
+    uint8_t* base_raw = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * 2 + 64,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    assert(base_raw);
+    s_base_buf = (uint8_t*)(((uintptr_t)base_raw + 63) & ~63);
+    memset(s_base_buf, 0, LCD_WIDTH * LCD_HEIGHT * 2);
     // 开机画面：logo 已按 RGB565 大端 baked 进 flash，直接拷入底图，
     // 开机即显示，状态横幅（加载中/连接WiFi）叠加其上，首帧视频到来后被覆盖。
-    memcpy(base_al, s_boot_logo, sizeof(s_boot_logo));
+    memcpy(s_base_buf, s_boot_logo, sizeof(s_boot_logo));
     ESP_LOGI(TAG, "帧缓冲已分配(PSRAM): %p / 底图: %p", s_frame_buf, s_base_buf);
 }
 
@@ -661,7 +672,7 @@ static bool read_exact(esp_http_client_handle_t client, uint8_t* dst, int len, i
 
 static void video_task(void* arg)
 {
-    uint8_t* fb = (uint8_t*)(((uintptr_t)s_frame_buf + 63) & ~63);
+    uint8_t* fb = s_frame_buf;   // 已在 lcd_init 中对齐，勿再二次对齐
     int last_ch = -1;
     uint32_t last_show = 0;
 
@@ -832,7 +843,7 @@ static void audio_task(void* arg)
  * 也能持续刷新 —— 用户能明确看到设备还在响应，而不是死机。 */
 static void osd_task(void* arg)
 {
-    uint8_t* fb = (uint8_t*)(((uintptr_t)s_frame_buf + 63) & ~63);
+    uint8_t* fb = s_frame_buf;   // 已在 lcd_init 中对齐，勿再二次对齐
     while (s_playing) {
         vTaskDelay(pdMS_TO_TICKS(100));
         if (!osd_need_refresh(s_last_frame_ms)) continue;
@@ -859,8 +870,8 @@ void tv_app_start(void)
     lcd_init();
     osd_init();
     battery_init();
-    // 首刷：显示开机画面（lcd_init 里已把 logo 拷入底图；指针按 64 对齐）
-    lcd_flush((uint8_t*)(((uintptr_t)s_base_buf + 63) & ~63));
+    // 首刷：显示开机画面（lcd_init 里已把 logo 拷入底图；s_base_buf 本身已 64 对齐）
+    lcd_flush(s_base_buf);
     xTaskCreatePinnedToCore(osd_task, "tv_osd", 4096, NULL, 4, NULL, 0);
 
     osd_set_status(OSD_ST_LOADING, "[加载中] 连接WiFi");
